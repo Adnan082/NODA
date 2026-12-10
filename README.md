@@ -94,8 +94,10 @@ python -m noda.eval.calibration
 
 <img src="assets/experiment3_summary_bars.png" width="800">
 
-Four configurations, all else held identical: **A** (real solver, control) is both
-accurate and honestly calibrated. **B** (one trained network) is ~5x more
+Four configurations, all else held identical: **A** (real solver, control) is
+accurate, and calibrated on the pooled measure: its inflation (0.76) was tuned to
+bring the spread-skill ratio, pooled over every cell and cycle, to 1.0 (the rank
+histograms below show it is not calibrated cell by cell). **B** (one trained network) is ~5x more
 overconfident than it should be (spread-skill 0.207 vs. A's 0.998) *and* ~10x less
 accurate. **C** (same network + tuned inflation) buys a better-looking calibration
 number without buying any real accuracy back -- exactly the "isotropic inflation
@@ -107,10 +109,35 @@ hidden.
 
 <img src="assets/experiment3_rank_histograms.png" width="800">
 
-The same story in more detail: A's members bracket the truth roughly evenly (flatter
-histogram); B and D both show the sharp U-shape of an ensemble whose members
-consistently miss the truth on the same side -- the visual signature of overconfidence,
-not just a summary statistic.
+The rank histograms add what the pooled number hides. The values below are read
+from the figure (about 1.13 million cell-cycles per configuration, within 1% of
+70 cycles x 128^2 cells); a calibrated 20-member ensemble would put the truth outside
+its members' range about 9.5% of the time.
+
+| Config | Truth outside the members' range | Truth above all members / below all members |
+|---|---|---|
+| A -- numerical | ~87% | ~1.0 (symmetric) |
+| B -- single surrogate | ~89% | ~1.55 |
+| C -- surrogate + inflation | ~6% | ~2.3 |
+| D -- multi-surrogate | ~84% | ~1.6 |
+
+- **A is underdispersed cell by cell, but shows no systematic bias.** Its U is as deep as B's, so its
+  spread-skill of 1.0 means spread and error match *on average*, not everywhere. Its
+  U is symmetric: the truth falls above and below the ensemble equally often.
+- **What separates the surrogates from A is the lopsided U.** In B and D the truth lies
+  above every member about 1.5-1.6 times as often as below: the members miss on the
+  same side, the signature of an error they all share.
+- **Inflation removes the U but not the lopsidedness.** C's histogram is slightly
+  dome-shaped (overdispersed, consistent with its spread-skill of 1.25), yet the truth is
+  still above the ensemble about 2.3 times as often as below. Widening the ensemble did
+  not remove the shared directional error -- the "isotropic inflation can't fix
+  directional bias" prediction, seen directly.
+
+**Open item:** why A is so underdispersed cell by cell while matching on average is not
+yet diagnosed (a likely candidate is spread concentrated in a few regions, for example far
+from the sensors). A map of spread against error per cell would settle it, and the
+calibration script should save the histogram counts so these values no longer have to
+be read from the figure.
 
 ### 4 -- OOD / external referee
 
