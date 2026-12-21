@@ -26,9 +26,10 @@ jobs:
       # Small override, not the full production dataset (2-4 min vs 5-10+) -- just
       # enough real data for the tests that need `make data` to have run (e.g.
       # tests/test_enkf.py's real_da_fixture) to actually execute rather than skip.
-      # Checkpoint-dependent tests (trained model weights, never committed -- see
-      # .gitignore) still correctly skip in CI; CI verifies code correctness, not
-      # trained-model quality, which is what the AWS training pipeline is for.
+      # 70 steps gives 71 frames, the minimum for the 70-cycle DA test: JAX clamps
+      # out-of-range indices, so a shorter dataset would silently repeat its last frame.
+      # Surrogate pipeline tests use random weights on a tiny generated dataset; CI
+      # verifies code correctness, not trained-model quality.
       - name: Generate small CI dataset
         run: |
           PYTHONPATH=src python -m noda.data.generate \
@@ -36,7 +37,7 @@ jobs:
             data.splits.val.num_trajectories=1 \
             data.splits.test.num_trajectories=1 \
             data.splits.ood.num_trajectories=1 \
-            data.num_steps=20
+            data.num_steps=70
 
       - name: Test
         run: make test

@@ -5,6 +5,7 @@ generation, training, W&B run info).
 from __future__ import annotations
 
 import hashlib
+import os
 import pathlib
 import subprocess
 
@@ -24,7 +25,9 @@ def config_hash(cfg: DictConfig) -> str:
 
 
 def git_sha(repo_root: pathlib.Path | None = None) -> str:
-    """Current commit SHA, or "nogit" if unavailable (e.g. no commits yet)."""
+    """Current commit SHA. Without a git repository (e.g. inside a Docker image) this
+    falls back to the NODA_GIT_SHA environment variable, then to "nogit".
+    """
     try:
         return (
             subprocess.check_output(
@@ -36,7 +39,15 @@ def git_sha(repo_root: pathlib.Path | None = None) -> str:
             .strip()
         )
     except Exception:
-        return "nogit"
+        return os.environ.get("NODA_GIT_SHA", "nogit")
+
+
+def require_frames(traj, n_frames: int, name: str) -> None:
+    """Raise if a trajectory is too short. JAX clamps out-of-range indices instead of
+    raising, so without this a short dataset silently repeats its last frame as truth.
+    """
+    if traj.shape[0] < n_frames:
+        raise ValueError(f"{name} trajectory has {traj.shape[0]} frames but this run needs {n_frames}")
 
 
 def save_trajectory(path, vorticity: np.ndarray, meta: dict) -> None:

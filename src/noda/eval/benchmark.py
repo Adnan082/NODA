@@ -39,6 +39,7 @@ from noda.assimilation.enkf import (
 from noda.data.sensors import load_sensor_mask
 from noda.models.train import load_split
 from noda.physics.observation import apply_H
+from noda.utils.io import require_frames
 from noda.utils.seed import KeyPurpose, derive_key
 
 REFERENCE_USD_PER_HOUR = 0.10  # documented assumption, see module docstring
@@ -91,6 +92,7 @@ def run_experiment2(
     sensor_taper = build_sensor_taper(grid_shape, sensor_indices, radius=cfg.da.localization.radius)
 
     truth_traj = jnp.asarray(load_split(data_dir, "test")[0])
+    require_frames(truth_traj, accuracy_n_cycles + 1, "test")
     obs_noise_std = cfg.da.obs_noise_std
     inflation_factor = cfg.da.inflation.factor
 

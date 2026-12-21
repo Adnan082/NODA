@@ -10,7 +10,7 @@ import numpy as np
 from hydra import compose, initialize_config_dir
 
 from noda.data.generate import run as generate_run
-from noda.utils.io import load_trajectory
+from noda.utils.io import git_sha, load_trajectory
 
 CONFIG_DIR = str(pathlib.Path(__file__).resolve().parents[1] / "configs")
 
@@ -76,9 +76,16 @@ def test_ood_split_disjoint_from_train(tmp_path):
     assert float(meta_ood["reynolds_number"]) != float(meta_train["reynolds_number"])
 
 
-def test_metadata_has_git_sha_and_config_hash(tmp_path):
+def test_metadata_has_git_sha_and_config_hash(tmp_path, monkeypatch):
+    monkeypatch.setattr("noda.data.generate.git_sha", lambda: "deadbeef")
     out_dir = _run(tmp_path, [], "run_a")
     _, meta = load_trajectory(out_dir / "train" / "traj_0000.npz")
 
     assert meta["config_hash"]
-    assert meta["git_sha"] != "nogit"
+    assert meta["git_sha"] == "deadbeef"
+
+
+def test_git_sha_uses_injected_value_without_a_repository(tmp_path, monkeypatch):
+    """B6: a Docker image has no .git folder, so the build passes the SHA in."""
+    monkeypatch.setenv("NODA_GIT_SHA", "abc123")
+    assert git_sha(repo_root=tmp_path) == "abc123"

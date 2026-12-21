@@ -45,6 +45,7 @@ from noda.data.sensors import load_sensor_mask
 from noda.eval.metrics import rank_histogram, spread_skill_ratio
 from noda.models.train import load_split
 from noda.physics.observation import apply_H
+from noda.utils.io import require_frames
 from noda.utils.seed import KeyPurpose, derive_key
 
 N_CYCLES = 70  # matches the exact horizon verified in Day 3/4
@@ -123,6 +124,7 @@ def _run_config(
     sensor_taper = build_sensor_taper(grid_shape, sensor_indices, radius=cfg.da.localization.radius)
 
     truth_traj = jnp.asarray(load_split(pathlib.Path(cfg.data.output_dir), "test")[0])
+    require_frames(truth_traj, n_cycles + 1, "test")
     obs_noise_std = cfg.da.obs_noise_std
 
     key = derive_key(cfg.seed, KeyPurpose.BENCHMARK, seed_offset)

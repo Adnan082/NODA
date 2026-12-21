@@ -20,9 +20,14 @@ COPY . .
 
 ENV JAX_PLATFORM_NAME=cpu
 
+# .git is not copied into the image, so pass the commit in for run metadata:
+#   docker build --build-arg GIT_SHA=$(git rev-parse HEAD) -t noda .
+ARG GIT_SHA=nogit
+ENV NODA_GIT_SHA=$GIT_SHA
+
 # Build-time sanity check: the image is only useful if the test suite actually
-# passes in it. Checkpoint-dependent tests skip (no trained weights baked into the
-# image -- see .dockerignore), same as a fresh git checkout.
+# passes in it. Tests generate their own tiny dataset and random weights; only the
+# tests that need the full `make data` output skip, same as a fresh git checkout.
 RUN PYTHONPATH=src pytest -q
 
 # Interactive use (make bench, make data, training against a mounted checkpoints/
