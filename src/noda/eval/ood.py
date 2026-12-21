@@ -28,6 +28,7 @@ spot (Experiment 3's actual finding).
 """
 from __future__ import annotations
 
+import json
 import pathlib
 
 import hydra
@@ -49,14 +50,15 @@ from noda.assimilation.ood import ensemble_residual
 from noda.data.sensors import load_sensor_mask
 from noda.models.train import load_split
 from noda.physics.observation import apply_H
+from noda.utils.io import config_hash, git_sha, require_frames
 from noda.utils.seed import KeyPurpose, derive_key
 
 N_CYCLES = 70  # matches the horizon verified in Day 3/4/5
 N_ENS = 20  # matches the configuration verified to beat no-DA in Day 3
 SWITCH_CYCLE = 35  # halfway: in-distribution for cycles 0..34, OOD from 35 onward
-IN_DIST_CALIBRATION_CYCLES = 20  # how many pre-switch cycles used to seed the relative trigger
+IN_DIST_CALIBRATION_CYCLES = 20  # cycles of a separate validation run used to set the trigger
 MARGIN_SIGMAS = 3.0  # trigger margin, in units of the in-distribution residual's own std --
-# tuned on in-distribution data only, per Day 3's discipline
+# tuned on in-distribution validation data only, never on the scored run
 BURN_IN_CYCLES = 30  # cycles run BEFORE calibration/measurement start, discarded from
 # both. Diagnosed directly (first run of this script): the residual computed on a
 # freshly-initialized ensemble decays smoothly for ~30+ cycles regardless of regime,
@@ -118,13 +120,59 @@ def _spliced_truth_and_obs(
     data_dir = pathlib.Path(cfg.data.output_dir)
     test_traj = jnp.asarray(load_split(data_dir, "test")[0])
     ood_traj = jnp.asarray(load_split(data_dir, "ood")[0])
+    require_frames(test_traj, burn_in_cycles + switch_cycle + 1, "test")
+    require_frames(ood_traj, n_cycles - switch_cycle + 1, "ood")
 
     test_segment = test_traj[burn_in_cycles : burn_in_cycles + switch_cycle + 1]
     truths = jnp.concatenate([test_segment, ood_traj[1 : n_cycles - switch_cycle + 1]], axis=0)
-    is_ood = jnp.concatenate([jnp.zeros(switch_cycle, dtype=bool), jnp.ones(n_cycles - switch_cycle, dtype=bool)])
-
     obs_sequence = _obs_from_truths(cfg, sensor_indices, truths, key)
-    return truths, obs_sequence, is_ood
+    return truths, obs_sequence
+
+
+def cycle_timing(n_cycles: int, switch_cycle: int) -> list[dict]:
+    """What is known at each cycle, in order: forecast from the previous analysis, compute
+    the residual and DECIDE, then assimilate this cycle's observation.
+
+    Cycle t starts from truth frame t and targets frame t + 1. Its decision has only seen
+    observations up to cycle t - 1. The first OOD observation belongs to `switch_cycle`,
+    so the first decision it can influence is at `switch_cycle + 1`, which is where the
+    positive ROC labels start.
+    """
+    return [
+        {
+            "cycle": t,
+            "forecast_origin_frame": t,
+            "target_frame": t + 1,
+            "decision_uses_observations_through_cycle": t - 1,
+            "observation_assimilated_after_decision": t,
+            "observation_is_ood": t >= switch_cycle,
+            "ood_observation_already_assimilated": t > switch_cycle,
+        }
+        for t in range(n_cycles)
+    ]
+
+
+def calibrate_trigger(
+    cfg: DictConfig, surrogate, numerical, physics_cfg, cycle_dt: float, n_ens: int, burn_in_cycles: int,
+    sensor_indices, taper, sensor_taper, keys: dict,
+) -> tuple[float, float]:
+    """(ema_init, margin) from a separate in-distribution run on the VALIDATION split:
+    its own trajectory, initial ensemble and noise. Never touches the test or OOD data
+    that Experiment 4 is scored on.
+    """
+    n_cycles = burn_in_cycles + IN_DIST_CALIBRATION_CYCLES
+    val_traj = jnp.asarray(load_split(pathlib.Path(cfg.data.output_dir), "val")[0])
+    require_frames(val_traj, n_cycles + 1, "val")
+    truths = val_traj[: n_cycles + 1]
+    run = _run_with_diagnostics(
+        initialize_ensemble(keys["calib_init"], truths[0], n_ens, perturbation_std=1.0),
+        _obs_from_truths(cfg, sensor_indices, truths, keys["calib_obs"]),
+        surrogate, numerical, physics_cfg, cycle_dt, ema_init=0.0, margin=jnp.inf, protect=False,
+        sensor_indices=sensor_indices, obs_noise_std=cfg.da.obs_noise_std, inflation_factor=cfg.da.inflation.factor,
+        taper=taper, sensor_taper=sensor_taper, key=keys["calib_filter"],
+    )
+    residuals = run["residuals"][burn_in_cycles:]
+    return float(np.mean(residuals)), MARGIN_SIGMAS * float(np.std(residuals))
 
 
 def _run_with_diagnostics(
@@ -157,12 +205,13 @@ def _run_with_diagnostics(
     keys = jax.random.split(key, n_cycles)
     state = state0
     ema = ema_init
-    analyses, residuals, triggered = [], [], []
+    analyses, residuals, triggered, baselines = [], [], [], []
     for t in range(n_cycles):
         key_s, key_n, key_a = jax.random.split(keys[t], 3)
         surrogate_forecast = surrogate.advance(state, key_s)
         r = float(ensemble_residual(state, surrogate_forecast, physics_cfg, cycle_dt))
         fires = r > ema + margin
+        baselines.append(ema)
         if protect and fires:
             forecast = numerical.advance(state, key_n)
         else:
@@ -188,6 +237,7 @@ def _run_with_diagnostics(
         "analyses": jnp.stack(analyses),
         "residuals": np.array(residuals),
         "triggered": np.array(triggered),
+        "baselines": np.array(baselines),
     }
 
 
@@ -230,41 +280,37 @@ def run_experiment4(
     obs_noise_std = cfg.da.obs_noise_std
 
     key = derive_key(cfg.seed, KeyPurpose.BENCHMARK, 400)
-    key_init, key_burnin, key_obs, key_calib, key_naive, key_protected = jax.random.split(key, 6)
+    # One split, one key per purpose. `filter` is shared by the naive and protected runs so
+    # they see identical perturbations and differ only in whether the fallback is active.
+    purposes = ("init", "burn_in_obs", "burn_in_filter", "obs", "filter", "calib_init", "calib_obs", "calib_filter")
+    keys = dict(zip(purposes, jax.random.split(key, len(purposes))))
 
     # --- burn in from a fresh random perturbation, purely in-distribution, before
     # calibrating or measuring anything -- see BURN_IN_CYCLES' docstring for why. ---
     print(f"[ood] burning in {burn_in_cycles} in-distribution cycles before measurement ...")
     data_dir = pathlib.Path(cfg.data.output_dir)
     test_traj = jnp.asarray(load_split(data_dir, "test")[0])
+    require_frames(test_traj, burn_in_cycles + 1, "test")
     burn_in_truths = test_traj[: burn_in_cycles + 1]
-    burn_in_obs = _obs_from_truths(cfg, sensor_indices, burn_in_truths, key_burnin)
-    state0_raw = initialize_ensemble(key_init, burn_in_truths[0], n_ens, perturbation_std=1.0)
+    burn_in_obs = _obs_from_truths(cfg, sensor_indices, burn_in_truths, keys["burn_in_obs"])
+    state0_raw = initialize_ensemble(keys["init"], burn_in_truths[0], n_ens, perturbation_std=1.0)
     burn_in = _run_with_diagnostics(
         state0_raw, burn_in_obs, surrogate, numerical, physics_cfg, cycle_dt, ema_init=0.0, margin=jnp.inf, protect=False,
         sensor_indices=sensor_indices, obs_noise_std=obs_noise_std, inflation_factor=inflation_factor,
-        taper=taper, sensor_taper=sensor_taper, key=key_burnin,
+        taper=taper, sensor_taper=sensor_taper, key=keys["burn_in_filter"],
     )
     state0 = burn_in["analyses"][-1]
 
-    truths, obs_sequence, is_ood = _spliced_truth_and_obs(
-        cfg, sensor_indices, n_cycles, switch_cycle, burn_in_cycles, key_obs
+    truths, obs_sequence = _spliced_truth_and_obs(
+        cfg, sensor_indices, n_cycles, switch_cycle, burn_in_cycles, keys["obs"]
     )
+    timing = cycle_timing(n_cycles, switch_cycle)
+    is_ood = np.array([c["ood_observation_already_assimilated"] for c in timing])
 
-    # --- calibrate the RELATIVE trigger on in-distribution cycles only (Day 3's
-    # discipline): ema_init seeds the moving average, margin is how big a RISE above
-    # the recent trend counts as anomalous, sized from this window's own natural
-    # cycle-to-cycle fluctuation (a few standard deviations) -- see
-    # _run_with_diagnostics' docstring for why a relative trigger is needed here. ---
-    print("[ood] calibrating the relative residual trigger on in-distribution cycles ...")
-    calib_obs = obs_sequence[:IN_DIST_CALIBRATION_CYCLES]
-    calib = _run_with_diagnostics(
-        state0, calib_obs, surrogate, numerical, physics_cfg, cycle_dt, ema_init=0.0, margin=jnp.inf, protect=False,
-        sensor_indices=sensor_indices, obs_noise_std=obs_noise_std, inflation_factor=inflation_factor,
-        taper=taper, sensor_taper=sensor_taper, key=key_calib,
+    print("[ood] calibrating the relative residual trigger on a separate validation run ...")
+    ema_init, margin = calibrate_trigger(
+        cfg, surrogate, numerical, physics_cfg, cycle_dt, n_ens, burn_in_cycles, sensor_indices, taper, sensor_taper, keys
     )
-    ema_init = float(np.mean(calib["residuals"]))
-    margin = MARGIN_SIGMAS * float(np.std(calib["residuals"]))
     print(f"[ood] ema_init={ema_init:.4f}  margin={margin:.4f} ({MARGIN_SIGMAS} x in-distribution residual std)")
 
     # --- naive: pure surrogate, no fallback, over the full spliced sequence ---
@@ -272,7 +318,7 @@ def run_experiment4(
     naive = _run_with_diagnostics(
         state0, obs_sequence, surrogate, numerical, physics_cfg, cycle_dt, ema_init, margin, protect=False,
         sensor_indices=sensor_indices, obs_noise_std=obs_noise_std, inflation_factor=inflation_factor,
-        taper=taper, sensor_taper=sensor_taper, key=key_naive,
+        taper=taper, sensor_taper=sensor_taper, key=keys["filter"],
     )
 
     # --- protected: fallback active over the full spliced sequence ---
@@ -280,7 +326,7 @@ def run_experiment4(
     protected = _run_with_diagnostics(
         state0, obs_sequence, surrogate, numerical, physics_cfg, cycle_dt, ema_init, margin, protect=True,
         sensor_indices=sensor_indices, obs_noise_std=obs_noise_std, inflation_factor=inflation_factor,
-        taper=taper, sensor_taper=sensor_taper, key=key_protected,
+        taper=taper, sensor_taper=sensor_taper, key=keys["filter"],
     )
 
     naive_rmse = np.array(
@@ -293,7 +339,7 @@ def run_experiment4(
         ]
     )
 
-    fpr, tpr, auc = _roc(naive["residuals"], np.asarray(is_ood))
+    fpr, tpr, auc = _roc(naive["residuals"], is_ood)
 
     results = {
         "ema_init": ema_init,
@@ -304,15 +350,30 @@ def run_experiment4(
         "naive_residuals": naive["residuals"],
         "naive_triggered": naive["triggered"],
         "protected_triggered": protected["triggered"],
-        "is_ood": np.asarray(is_ood),
+        "is_ood": is_ood,
+        "naive_baselines": naive["baselines"],
         "roc_auc": auc,
         "roc_fpr": fpr,
         "roc_tpr": tpr,
     }
+    _write_cycles_json(cfg, results, timing, out_dir / "experiment4_cycles.json")
     _write_table(results, out_dir / "experiment4_table.txt")
     _plot_residual_and_rmse(results, out_dir / "experiment4_residual_and_rmse.png")
     _plot_roc(results, out_dir / "experiment4_roc.png")
     return results
+
+
+def _write_cycles_json(cfg: DictConfig, results: dict, timing: list[dict], out_path: pathlib.Path) -> None:
+    """Every per-cycle value behind the table and figures, with its timing."""
+    per_cycle = ("naive_residuals", "naive_baselines", "naive_triggered", "protected_triggered", "naive_rmse", "protected_rmse")
+    cycles = [{**row, **{name: results[name][row["cycle"]].item() for name in per_cycle}} for row in timing]
+    record = {
+        "config_hash": config_hash(cfg), "git_sha": git_sha(), "seed": cfg.seed,
+        "switch_cycle": results["switch_cycle"], "ema_init": results["ema_init"], "margin": results["margin"],
+        "trigger_calibration_split": "val", "roc_auc": results["roc_auc"], "cycles": cycles,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(record, indent=1))
 
 
 def _write_table(results: dict, out_path: pathlib.Path) -> None:
@@ -344,16 +405,7 @@ def _plot_residual_and_rmse(results: dict, out_path: pathlib.Path) -> None:
     switch = results["switch_cycle"]
     residuals = results["naive_residuals"]
 
-    # recompute the exact EMA trace _run_with_diagnostics used (including freezing
-    # while triggered), for plotting -- the trigger is relative to this moving
-    # trend, not a flat line, so that's what belongs on the chart.
-    ema_alpha = 0.1
-    ema_trace = np.empty_like(residuals)
-    ema = results["ema_init"]
-    for t, (r, fired) in enumerate(zip(residuals, results["naive_triggered"])):
-        ema_trace[t] = ema
-        if not fired:
-            ema = ema_alpha * r + (1 - ema_alpha) * ema
+    ema_trace = results["naive_baselines"]
 
     fig, axes = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
 
