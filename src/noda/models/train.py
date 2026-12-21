@@ -117,24 +117,24 @@ def evaluate_full(
 
     Processed in fixed-size chunks (not one giant batch) to bound memory; the last
     chunk is padded by wrapping around to the start so every chunk is the same shape
-    (avoids a second JIT compilation for one odd-sized trailing chunk).
+    (avoids a second JIT compilation for one odd-sized trailing chunk). Padded windows
+    are left out of the average, so every window counts exactly once.
     """
     n_windows = windows.shape[0]
     total_loss = 0.0
-    n_chunks = 0
     for start in range(0, n_windows, chunk_size):
         idx = (jnp.arange(start, start + chunk_size)) % n_windows  # wrap-pad last chunk
         w0_batch, targets_batch = _gather_windows(windows[idx], data, window_len)
-        total_loss += float(evaluate_rollout(model, w0_batch, targets_batch))
-        n_chunks += 1
-    return total_loss / n_chunks
+        n_valid = min(chunk_size, n_windows - start)
+        total_loss += float(jnp.sum(evaluate_rollout(model, w0_batch, targets_batch)[:n_valid]))
+    return total_loss / n_windows
 
 
-def rollout_loss(
+def rollout_loss_per_window(
     model: FNO2d, w0_batch: Float[Array, "B H W"], targets_batch: Float[Array, "B K H W"]
-) -> Float[Array, ""]:
-    """Mean squared error, autoregressively unrolled K steps and averaged over both
-    the batch and the K steps -- penalizes compounding rollout error directly, not
+) -> Float[Array, "B"]:  # noqa: F821 - jaxtyping shape symbol
+    """Mean squared error of each window, autoregressively unrolled K steps and averaged
+    over the K steps -- penalizes compounding rollout error directly, not
     just the next-step prediction.
     """
 
@@ -153,15 +153,33 @@ def rollout_loss(
         _, step_losses = jax.lax.scan(step, w0, targets)
         return jnp.mean(step_losses)
 
-    return jnp.mean(jax.vmap(rollout_one)(w0_batch, targets_batch))
+    return jax.vmap(rollout_one)(w0_batch, targets_batch)
+
+
+def rollout_loss(
+    model: FNO2d, w0_batch: Float[Array, "B H W"], targets_batch: Float[Array, "B K H W"]
+) -> Float[Array, ""]:
+    """The training objective: rollout_loss_per_window averaged over the batch."""
+    return jnp.mean(rollout_loss_per_window(model, w0_batch, targets_batch))
+
+
+def apply_optimizer(optimizer: optax.GradientTransformation, grads, opt_state, params):
+    """One optimiser update. For a complex parameter z = x + iy, JAX returns
+    dL/dx - i*dL/dy, whose negative does NOT point downhill in y. Conjugating gives
+    dL/dx + i*dL/dy, so real and imaginary parts both descend. The FNO's spectral
+    weights are complex; every checkpoint trained before this fix updated their
+    imaginary parts in the wrong direction.
+    """
+    grads = jax.tree_util.tree_map(lambda g: jnp.conj(g) if jnp.iscomplexobj(g) else g, grads)
+    updates, opt_state = optimizer.update(grads, opt_state, params)
+    return eqx.apply_updates(params, updates), opt_state
 
 
 def make_train_step(optimizer: optax.GradientTransformation):
     @eqx.filter_jit
     def train_step(model, opt_state, w0_batch, targets_batch):
         loss, grads = eqx.filter_value_and_grad(rollout_loss)(model, w0_batch, targets_batch)
-        updates, opt_state = optimizer.update(grads, opt_state, model)
-        model = eqx.apply_updates(model, updates)
+        model, opt_state = apply_optimizer(optimizer, grads, opt_state, model)
         return model, opt_state, loss
 
     return train_step
@@ -169,7 +187,7 @@ def make_train_step(optimizer: optax.GradientTransformation):
 
 @eqx.filter_jit
 def evaluate_rollout(model, w0_batch, targets_batch):
-    return rollout_loss(model, w0_batch, targets_batch)
+    return rollout_loss_per_window(model, w0_batch, targets_batch)
 
 
 def build_model(cfg: DictConfig, key: PRNGKeyArray) -> FNO2d:

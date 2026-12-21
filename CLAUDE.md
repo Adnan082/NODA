@@ -1,102 +1,102 @@
 # CLAUDE.md — NODA
 
-> Read this fully before writing code. This project has one non-obvious scientific
-> claim at its centre. If you lose that claim, the project degrades into a generic
-> "train an FNO" repo, which is worthless. Everything here serves the claim.
+> Read this fully before writing code. This project asks one scientific question.
+> Everything here serves answering it honestly, including when the answer is negative.
+>
+> **Status (December 2026):** under revision after an audit. See `audit/` and the
+> hypothesis register in `PROBLEM.md`. Results in `legacy/` come from pre-fix code.
 
 ---
 
-## 1. The claim (memorise this)
+## 1. The question (memorise this)
 
-An ensemble Kalman filter measures its own uncertainty by **how much its ensemble
-members disagree with each other**. That is its only instrument.
+When every ensemble member is forecast by the same neural network, does error build up
+through the EnKF loop while ensemble spread fails to show it?
 
-When the forecast model is a neural surrogate, **every member is pushed through the
-same network with the same weights**. Members differ only in their initial states.
-Therefore:
+An ensemble Kalman filter estimates its uncertainty from how much its members disagree.
+Split the surrogate's forecast error for member i into a part common to all members and a
+part that differs between them:
 
-- Error in the *state* → members diverge → appears as spread → **measured correctly**.
-- Error in the *model* → shifts all members identically, in the same direction →
-  contributes **exactly zero** to spread → **structurally invisible**.
+- The **common** part shifts the ensemble mean and leaves the spread unchanged.
+- The **member-dependent** part can change the spread, because the error of one network
+  still depends on the state it is given.
 
-**Consequence: a surrogate-driven EnKF is systematically overconfident, and it has no
-instrument capable of detecting this.** Its reported confidence covers state uncertainty
-only, while being presented as total confidence.
+So a shared surrogate *may* leave the filter overconfident. How large the common part is,
+and whether it accumulates over cycles, must be measured, not assumed. Shared error is not
+unique to neural networks.
 
-Analogy to keep in mind: a navigator with a 5-degree miscalibrated compass. Her
-position error grows every hour. Her uncertainty circle does not widen at all. She
-cannot detect it with her own instruments, because the compass *is* the instrument.
+### Hypotheses, not facts
 
-**This repo exists to measure that effect, test whether it can be fixed, and build the
-external check that catches it in deployment.**
-
-### Corollaries that drive design decisions
-
-- **Inflation does not fix it.** Inflation adds *isotropic* spread. Surrogate bias is
-  *directional*. Inflating produces a bigger circle around a wrong centre — more honest
-  about being unsure, no closer to truth. We must demonstrate this, not assume it.
-- **The check must come from outside the ensemble.** Asking the ensemble to audit
-  itself is asking 100 people who read the same wrong newspaper why they agree. The
-  external referee is the **PDE residual** — physics the network never learned and
-  cannot influence.
-- **Multi-surrogate ensembles are the candidate fix.** Train K networks with different
-  seeds, assign N/K members to each. Members now disagree about the *model*, so model
-  error becomes visible as spread.
+- **Inflation** widens spread around the ensemble mean. It may not correct a shared
+  directional error. This has not been tested yet: the reported "inflated" run used 1.0.
+- **Multi-surrogate ensembles** may make some model error visible as spread. The reported
+  run did not support this, and the networks' errors were correlated.
+- **The PDE residual** uses no network weights, but it depends on the assumed equation,
+  parameters and filter state. Always compare it with observation-minus-forecast error.
 
 ---
 
 ## 2. What the system is
 
-A real-time state-estimation service. It estimates a full 2D turbulent vorticity field
+An offline research benchmark. It estimates a full 2D forced vorticity field
 (128x128 = 16,384 unknowns) from ~200 sparse noisy point sensors (~1.2% coverage), using
 an ensemble Kalman filter whose forecast model is a Fourier Neural Operator instead of a
 numerical solver.
 
 It additionally:
-- reports calibrated uncertainty (conformal + ensemble spread),
-- checks its own answers against the true PDE residual,
-- falls back to the numerical solver when the residual check fires.
+- measures whether ensemble spread matches analysis error (it does not yet report
+  calibrated uncertainty),
+- computes a PDE residual for each forecast,
+- can fall back to the numerical solver when the residual check fires.
 
-**Why a surrogate at all:** the numerical solver is CFL-limited and needs O(100s) of tiny
-internal steps per assimilation interval, times N ensemble members. The surrogate crosses
-the interval in one batched forward pass. That buys larger N and higher assimilation
-frequency at fixed wall-clock — which is what actually improves accuracy. **Speed is not
-the goal; speed is how we purchase accuracy.**
+Conformal prediction, coverage and a streaming service are **not implemented**.
 
-**Why DA at all (do not skip this framing):** a free-running surrogate rollout on a chaotic
-system diverges — guaranteed, by positive Lyapunov exponents. Inside the loop it never runs
-more than one interval before observations pull it back, so error never compounds. A model
-too unreliable to forecast alone is entirely reliable inside a correction loop.
+**Why a surrogate at all:** the numerical solver takes 20 internal steps per assimilation
+interval for every member, and the surrogate takes one forward pass. The hope is to buy a
+larger N or more frequent assimilation. The measured CPU speed-up is only 1.2-1.7x and has
+not yet bought accuracy.
+
+**Why DA:** observations can limit forecast error, but they do not guarantee it. Surrogate
+error **can compound through the loop**, because each analysis starts the next forecast and
+cells away from sensors get no direct correction. In the audit, the surrogate filter was
+barely better than a free run at cycle 70 and diverged in a longer run. Whether and how
+error builds up is the research question, so never assume it does not.
 
 ---
 
 ## 3. The four experiments = the deliverable
 
-The repo is finished when these four figures exist and are reproducible via `make bench`.
+The "Hypothesis" column states what each experiment tests, not what was found. Current
+outcomes are in `PROBLEM.md`.
 
-| # | Name | Claim | Key output |
+| # | Name | Hypothesis | Key output |
 |---|---|---|---|
-| 1 | `necessity` | Free-running surrogate diverges; NO-EnKF stays on attractor | Divergence-vs-time curve, both |
-| 2 | `equivalence` | NO-EnKF matches numerical-EnKF accuracy at far lower cost/cycle | Accuracy + **cost/latency table**, ensemble-size scaling |
-| 3 | `calibration` | **THE CORE RESULT.** Surrogate-EnKF is overconfident; inflation doesn't fix it; multi-surrogate does | Spread-skill ratio vs N, rank histograms, coverage |
-| 4 | `ood` | Residual check detects induced regime shift; fallback recovers; naive version publishes green | Residual timeseries + ROC + side-by-side failure |
+| 1 | `necessity` | A free-running surrogate diverges; assimilation limits its error | Divergence-vs-time curve, both |
+| 2 | `equivalence` | The surrogate EnKF approaches numerical accuracy at lower cost per cycle | Accuracy + **cost/latency table**, ensemble-size scaling |
+| 3 | `calibration` | **THE CORE QUESTION.** Spread under-represents error when one surrogate is shared | RMSE and spread per cycle, rank-histogram tails, CRPS |
+| 4 | `ood` | The residual detects a regime change better than innovations do; fallback recovers accuracy | False alarms per 100 cycles, delay, AUROC, same-regime control |
 
-**Experiment 3 is the contribution.** Experiments 1, 2, 4 are supporting. If time is short,
+**Experiment 3 is the core.** Experiments 1, 2, 4 are supporting. If time is short,
 protect 3. Prioritise in this order: 3 > 2 > 4 > 1.
 
 ### Experiment 3 design (be precise here)
 
-Run four configurations at matched ensemble sizes, all else identical:
+Run every configuration as a **paired** case: same trajectory, start time, sensor mask,
+initial ensemble, observations and perturbation keys.
 
-| Config | Forward model | Inflation | Expected |
-|---|---|---|---|
-| `A_numerical` | jax-cfd solver | tuned | spread-skill ~= 1.0 (control) |
-| `B_surrogate_noinfl` | 1 FNO | none | spread-skill << 1.0 (overconfident) |
-| `C_surrogate_infl` | 1 FNO | tuned | spread-skill closer to 1 **but RMSE not improved** |
-| `D_multisurrogate` | K=5 FNOs, N/K each | tuned | spread-skill ~= 1.0 **and** RMSE improved |
+| Config | Forward model | Anomaly multiplier |
+|---|---|---|
+| `A` | numerical solver | 1.0 and 0.76 |
+| `B` | 1 FNO | 1.0 and 0.76 |
+| `C` | 1 FNO | one factor chosen on validation, evaluated once on test |
+| `D` | K FNOs, N/K members each | same as A and B |
 
-The point of C is to show inflation buys *honesty* without buying *accuracy*.
-Report RMSE and spread-skill together — the story is in the pair, not either alone.
+- A multiplier **below 1 is deflation**. Never label it "no inflation" or "inflation".
+- Exclude spin-up using a window fixed in advance, and also show per-cycle curves.
+- Include climatology, the time-matched training mean, persistence and no-sensor runs.
+- Use several start times and sensor masks. Make no claim from a single run.
+
+The legacy runs did none of this: A, B and D used 0.76, C used 1.0, and runs were unpaired.
 
 ---
 
@@ -104,16 +104,16 @@ Report RMSE and spread-skill together — the story is in the pair, not either a
 
 - **Spread-skill ratio.** For a calibrated ensemble, `RMSE(ens_mean)^2 ~= ((N+1)/N) * mean_variance`.
   Report `ratio = sqrt(((N+1)/N) * mean_var) / rmse_of_mean`. **Ratio < 1 means overconfident.**
-  This single number is the headline of Experiment 3.
+  Report it per cycle and over a window that excludes
+  spin-up; one pooled number can hide a collapsed ensemble.
 - **CRPS**, fair/unbiased ensemble form:
   `CRPS = mean_i|x_i - y| - (1/(2*N*(N-1))) * sum_ij |x_i - x_j|`
   (note `N*(N-1)`, not `N^2` — the biased version will quietly flatter small ensembles).
 - **Rank histogram.** Rank of truth among sorted members, per grid cell, accumulated.
-  U-shaped = underdispersive (overconfident). Dome = overdispersive. Flat = calibrated.
-- **Coverage.** Fraction of times truth falls inside the nominal (1-alpha) conformal interval.
-  Must be evaluated **both** in-distribution and off-distribution.
-- **Cost.** Wall-clock seconds AND estimated USD per assimilation cycle. The literature
-  almost never reports this; we always do.
+  U-shaped is consistent with too little spread, but bias can also cause it. Report both
+  tails, their sum and their difference. Equal tails do not prove zero bias.
+- **Cost.** Wall-clock seconds AND estimated USD per assimilation cycle, as the median of
+  repeated timings. State the hardware and the assumed hourly price.
 
 ---
 
@@ -131,17 +131,17 @@ Report RMSE and spread-skill together — the story is in the pair, not either a
   physical constant, it belongs in `configs/`.
 - **Type hints everywhere.** `jaxtyping` annotations on array shapes where non-obvious.
 - **Docstrings state the physics**, not just the signature. Say what the tensor *means*.
-- Experiment tracking: **W&B**, project `noda`. Log config hash + git SHA on every run.
+- Save every reported number as JSON with its config, seed and git SHA. W&B logging exists
+  in training but is off by default.
 
 ### Non-negotiable invariants
 
 1. `H` (observation operator) is **exact and analytic** — sparse point sampling. It is
    **never learned**. Only the forward model `M` is replaced by a network.
 2. The residual check uses the **true discretised PDE operator**, never the surrogate.
-   If the residual ever depends on network weights, the check is worthless — it must be
-   an external referee.
-3. `A_numerical` is the control and must stay runnable at all times. Every surrogate
-   claim is relative to it.
+   The residual must never depend on network weights.
+3. `A_numerical` is the reference run and must stay runnable at all times. Check that it is
+   itself calibrated before using it as a control.
 4. Never report accuracy without calibration alongside. RMSE alone hides the entire point
    of this project.
 
@@ -151,12 +151,12 @@ Report RMSE and spread-skill together — the story is in the pair, not either a
 
 ```
 src/noda/
-  physics/      solver.py (jax-cfd wrapper) | residual.py (PDE residual = the referee)
+  physics/      solver.py (jax-cfd wrapper) | residual.py (PDE residual check)
                 observation.py (H, exact, sparse point sampling)
   data/         generate.py (trajectories, incl. held-out OOD regime) | sensors.py (masks)
   models/       fno.py (Equinox FNO, learns the dt flow map) | train.py (rollout-regularised)
-  assimilation/ enkf.py (THE CORE) | inflation.py | conformal.py | ood.py (residual trigger + fallback)
-  eval/         metrics.py (spread-skill, CRPS, rank hist, coverage) | benchmark.py (the 4 experiments)
+  assimilation/ enkf.py (THE CORE) | inflation.py | ood.py (residual trigger + fallback)
+  eval/         metrics.py (spread-skill, CRPS, rank hist) | divergence.py | benchmark.py | calibration.py | ood.py
   utils/        seed.py, io.py
 configs/        hydra: data/ model/ da/ experiment/
 tests/          physics conservation, EnKF known-answer, metric correctness
@@ -180,19 +180,21 @@ w = curl(u),  div(u) = 0,  f = curl of sin(k*y) x_hat  (Kolmogorov forcing)
 State is vorticity `w(x,y,t)` on a 128x128 periodic grid. Derivatives via FFT (domain is
 periodic — use spectral, not finite differences). `nu = 1/Re`.
 
-**Residual** (the referee), for consecutive fields:
+**Residual**, for consecutive fields:
 ```
 R = (w_{t+1} - w_t)/dt + u.grad(w) - nu*lap(w) + alpha*w - f
 ```
-Report `||R||` normalised by `||dw/dt||` so the threshold is dimensionless and transfers
-across regimes.
+Report `||R||` normalised by `||dw/dt||` so it is dimensionless. Whether one threshold
+transfers across regimes has not been shown.
 
 **OOD regime** for Experiment 4: hold out a shifted Reynolds number (and/or altered forcing
 wavenumber) at data-generation time. Never let it touch training.
 
 ---
 
-## 8. Build order and exit criteria
+## 8. Original build order (historical)
+
+This was the July 2026 plan. The current work follows the audit fixes.
 
 Work in this order. Each day must end with its exit criterion met before moving on.
 
@@ -202,7 +204,7 @@ Work in this order. Each day must end with its exit criterion met before moving 
 | 2 | FNO + rollout-regularised training | Trained surrogate; divergence-horizon figure (**Exp 1**) |
 | 3 | EnKF with both forward models, inflation, localization | RMSE drops vs. no-DA; known-answer test passes |
 | 4 | Cost/latency benchmark + ensemble scaling | **Exp 2** table complete |
-| 5 | Spread-skill, rank hist, multi-surrogate, conformal | **Exp 3 — the core result** |
+| 5 | Spread-skill, rank hist, multi-surrogate (conformal was planned, not built) | **Exp 3 — the core result** |
 | 6 | Residual trigger, fallback, OOD demo; CI; Docker | **Exp 4** + green CI |
 | 7 | Full sweep, figures, README, report | `make bench` regenerates everything |
 
@@ -223,9 +225,9 @@ dashboard, not the science.
   first, then reuse.
 - **Do not evaluate the surrogate only one-step.** One-step loss looks great while rollout
   is unstable. Early-stop on **rollout stability**, not one-step MSE.
-- **Do not tune inflation separately per configuration and then compare.** That hides the
-  effect being measured. Tune on `A_numerical`, hold fixed, or report both tuned and
-  matched.
+- **Tune inflation on validation data only.** Report matched factors for every model, and
+  tuned factors separately. Never tune on the evaluation trajectory.
+- **Check that the flow is turbulent** in the evaluation window before calling it so.
 - **Do not let the OOD data leak into training.** Check this explicitly; it silently
   destroys Experiment 4.
 - **Beware the biased CRPS estimator.** Using `N^2` instead of `N*(N-1)` makes small
@@ -238,10 +240,9 @@ dashboard, not the science.
 The individual components are published work (surrogate-accelerated EnKF; conformal UQ for
 operator surrogates; physics-residual trust signals). **Never claim to have invented them.**
 
-The contribution is: **the integration, the measurement of the shared-surrogate calibration
-failure, and the deployed external check.** State that plainly. Report where the method
-fails (e.g. ensemble sizes at which surrogate bias outweighs the benefit) — negative results
-stay in.
+The aim is a controlled measurement of how shared surrogate error affects EnKF calibration.
+The closest precedent is Kotsuki et al. (2025), who cycled an EnKF with ClimaX. State
+negative results plainly and keep them in. Do not describe a hypothesis as a finding.
 
 Related framing worth keeping accurate: ECMWF runs an ML forecast model operationally
 (AIFS), but it still relies on physics-based data assimilation for initial conditions. The
@@ -263,5 +264,6 @@ just compute.
 - **Innovation** — `y_obs - H(x_forecast)`, i.e. observation minus prediction.
 - **Inflation** — artificially widening spread to counter underdispersion.
 - **Localization** — suppressing correlations beyond a radius to kill sampling noise.
-- **Type A error** — uncertainty about the state. Visible in spread.
-- **Type B error** — error in the model itself. **Invisible in spread. This project's subject.**
+- **Type A error** — uncertainty about the state. Spread is meant to represent it.
+- **Type B error** — error in the model itself. The part shared by all members does not
+  appear in spread. **This project's subject.**

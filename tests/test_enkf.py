@@ -161,6 +161,9 @@ def real_da_fixture():
 
 def _run_da_and_free(real_da_fixture, n_ens, n_cycles, obs_noise_std, inflation_factor, seed):
     cfg, truth_traj, sensor_indices, forward_model, taper, sensor_taper = real_da_fixture
+    # JAX clamps out-of-range indices, so a short dataset would silently repeat its last
+    # frame as "truth" instead of failing.
+    assert truth_traj.shape[0] >= n_cycles + 1
     key = jax.random.PRNGKey(seed)
     key_init, key_obs, key_da, key_free = jax.random.split(key, 4)
 

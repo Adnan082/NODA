@@ -5,9 +5,8 @@ discretised vorticity equation:
 
     R = (w_next - w_t)/dt + u.grad(w) - nu*lap(w) + alpha*w - f
 
-evaluated at w_t, using the exact same spectral primitives
-(physics.solver.wavenumbers/laplacian/nonlinear_term/forcing_hat) the real solver's
-own right-hand side is built from -- so an in-distribution trajectory produced by the
+evaluated at w_t with physics.solver.tendency_hat, which tests check against the
+solver's own right-hand side -- so an in-distribution trajectory produced by the
 real solver gives a small residual "for free" (it satisfies its own equation up to
 time-discretization error), while a trajectory the surrogate has driven off the true
 manifold gives a large one.
@@ -37,13 +36,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float
 
-from noda.physics.solver import (
-    PhysicsConfig,
-    forcing_hat,
-    laplacian,
-    nonlinear_term,
-    wavenumbers,
-)
+from noda.physics.solver import PhysicsConfig, tendency_hat
 
 
 @contextlib.contextmanager
@@ -61,20 +54,8 @@ def _residual_terms(w_t: Float[Array, "H W"], w_next: Float[Array, "H W"], cfg: 
     public entry points below -- the only difference between them is dtype handling
     around this call, never the formula itself.
     """
-    kx, ky, k2 = wavenumbers(cfg)
-    w_hat = jnp.fft.rfft2(w_t)
-
     dwdt = (w_next - w_t) / dt
-    dwdt_hat = jnp.fft.rfft2(dwdt)
-
-    nu = 1.0 / cfg.reynolds_number
-    residual_hat = (
-        dwdt_hat
-        + nonlinear_term(w_hat, kx, ky, k2)
-        - nu * laplacian(w_hat, k2)
-        + cfg.linear_drag * w_hat
-        - forcing_hat(cfg).astype(w_hat.dtype)
-    )
+    residual_hat = jnp.fft.rfft2(dwdt) - tendency_hat(jnp.fft.rfft2(w_t), cfg)
 
     residual_norm = jnp.linalg.norm(jnp.fft.irfft2(residual_hat, s=w_t.shape))
     dwdt_norm = jnp.linalg.norm(dwdt)

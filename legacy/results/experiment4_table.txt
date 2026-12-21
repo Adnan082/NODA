@@ -1,0 +1,11 @@
+Experiment 4: OOD detection + fallback recovery
+
+relative trigger: ema_init=5.7178, margin=0.2667 (fires when residual exceeds its own recent moving average by more than margin)
+regime switch at cycle: 35
+residual-check ROC AUC (detecting OOD from residual alone): 0.9714
+
+                        pre-switch RMSE   post-switch RMSE
+               naive             0.7804            10.1641
+           protected             0.7802            10.1883
+
+fallback fired on 34/35 post-switch cycles (of 0/35 pre-switch -- should be ~0 pre-switch if the threshold is well-calibrated).

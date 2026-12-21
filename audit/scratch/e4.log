@@ -1,0 +1,42 @@
+REPO: test0->OOD 
+  AUC repo-res 0.9714 fixed-res 0.9714 innov 1.0000  relabel(+1) repo 1.0000 
+  repo-res pre [5.62 5.46 5.08 5.04] post [13.97 17.   18.39 17.06] | fixed pre [5.61 5.44 5.06 5.02] post [13.96 17.   18.39 17.03] 
+  innov pre/post 0.13 10.97 2.84 rmse pre/post mean 0.766 10.122 last 10.141 spread pre/last 0.825 2.704 field rms post 8.7630615234375
+NULL same regime, turbulent frames test1[350:] 
+  AUC repo-res 0.9714 fixed-res 0.9714 innov 1.0000  relabel(+1) repo 1.0000 
+  repo-res pre [5.62 5.46 5.08 5.04] post [11.34 14.41 15.22 12.99] | fixed pre [5.61 5.44 5.06 5.02] post [11.32 14.38 15.19 12.96] 
+  innov pre/post 0.13 7.66 1.2 rmse pre/post mean 0.766 8.119 last 8.418 spread pre/last 0.825 2.734 field rms post 6.393700122833252
+NULL same regime test1[200:]  
+  AUC repo-res 0.9714 fixed-res 0.9714 innov 1.0000  relabel(+1) repo 1.0000 
+  repo-res pre [5.62 5.46 5.08 5.04] post [ 9.55 13.92 15.09 13.22] | fixed pre [5.61 5.44 5.06 5.02] post [ 9.55 13.92 15.08 13.17] 
+  innov pre/post 0.13 4.35 0.9 rmse pre/post mean 0.766 6.856 last 10.1 spread pre/last 0.825 2.687 field rms post 9.634811401367188
+NULL same regime same phase test1[66:101] 
+  AUC repo-res 0.0008 fixed-res 0.0000 innov 0.5029  relabel(+1) repo 0.0008 
+  repo-res pre [5.62 5.46 5.08 5.04] post [5.01 4.96 4.82 5.09] | fixed pre [5.61 5.44 5.06 5.02] post [4.99 4.94 4.79 5.05] 
+  innov pre/post 0.13 0.15 0.15 rmse pre/post mean 0.766 1.171 last 1.481 spread pre/last 0.825 2.715 field rms post 6.274014949798584
+fallback w/ training-regime solver 
+  AUC repo-res 0.9714 fixed-res 0.9714 innov 1.0000  relabel(+1) repo 1.0000 
+  repo-res pre [5.62 5.46 5.08 5.04] post [25.78 24.6  23.74 24.86] | fixed pre [5.61 5.44 5.06 5.02] post [25.77 24.59 23.73 24.86] 
+  innov pre/post 0.13 10.97 2.51 rmse pre/post mean 0.766 10.299 last 10.271 spread pre/last 0.825 1.06 field rms post 8.7630615234375
+fallback w/ TRUE OOD-regime solver 
+  AUC repo-res 0.9714 fixed-res 0.9714 innov 1.0000  relabel(+1) repo 1.0000 
+  repo-res pre [5.62 5.46 5.08 5.04] post [26.83 27.22 27.23 20.89] | fixed pre [5.61 5.44 5.06 5.02] post [26.82 27.21 27.22 20.9 ] 
+  innov pre/post 0.13 10.97 2.47 rmse pre/post mean 0.766 10.235 last 10.351 spread pre/last 0.825 1.469 field rms post 8.7630615234375
+LONG in-dist run 30..480: repo trigger false alarms 383 / 450 first at cycle 97
+ t repo-res fixed rmse spread
+0 4.58 4.58 0.221 0.981
+30 5.62 5.61 0.57 0.759
+60 5.2 5.18 0.906 0.775
+90 4.77 4.74 1.269 1.878
+120 5.54 5.53 2.371 6.161
+150 5.69 5.7 5.0 13.772
+180 8.16 8.18 8.827 21.935
+210 15.63 15.67 12.478 29.718
+240 25.44 25.52 17.725 36.289
+270 27.77 27.8 20.602 45.219
+300 23.1 23.12 21.13 60.718
+330 13.45 13.42 25.502 92.705
+360 13.17 13.16 207.707 1079.437
+390 450.42 450.39 7150.293 37901.766
+420 15888.74 15888.74 206469.125 1084916.875
+450 625269.69 625269.69 5147090.5 26628572.0
