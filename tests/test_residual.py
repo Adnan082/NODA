@@ -4,9 +4,21 @@ state pair -- otherwise it's useless as a trigger.
 """
 import jax
 import jax.numpy as jnp
+from jax_cfd.spectral.utils import vorticity_to_velocity
 
 from noda.physics.residual import pde_residual
-from noda.physics.solver import PhysicsConfig, advance, make_step_fn
+from noda.physics.solver import (
+    PhysicsConfig,
+    advance,
+    laplacian,
+    make_equation,
+    make_grid,
+    make_step_fn,
+    nonlinear_term,
+    tendency_hat,
+    velocity_hat,
+    wavenumbers,
+)
 
 SMALL_CFG = PhysicsConfig(
     grid_size=32,
@@ -85,3 +97,60 @@ def test_residual_never_touches_a_network():
 
     params = set(inspect.signature(pde_residual).parameters)
     assert params == {"w_t", "w_next", "cfg", "dt"}
+
+
+def _turbulent_state():
+    """A vigorous multi-scale field: advection matters here, unlike in the weak
+    spun-up state above, whose tiny amplitude hid a reversed advection term (B2).
+    """
+    n = SMALL_CFG.grid_size
+    noise_hat = jnp.fft.rfft2(jax.random.normal(jax.random.PRNGKey(4), (n, n), dtype=jnp.float32))
+    kx, ky, k2 = wavenumbers(SMALL_CFG)
+    w = jnp.fft.irfft2(jnp.where((k2 > 0) & (k2 < 36), noise_hat, 0.0))
+    return 10.0 * w / jnp.std(w)
+
+
+def test_advection_matches_manufactured_solution():
+    """B2: for w = cos(x) + cos(2y), u.grad(w) = -1.5 sin(x) sin(2y) exactly."""
+    n = SMALL_CFG.grid_size
+    x, y = jnp.meshgrid(*(2 * [2 * jnp.pi * jnp.arange(n) / n]), indexing="ij")
+    w = jnp.cos(x) + jnp.cos(2 * y)
+    advection = jnp.fft.irfft2(nonlinear_term(jnp.fft.rfft2(w), *wavenumbers(SMALL_CFG)))
+    assert jnp.allclose(advection, -1.5 * jnp.sin(x) * jnp.sin(2 * y), atol=1e-4)
+
+
+def test_velocity_matches_jax_cfd():
+    """B2: the residual's velocity must equal the solver's, not its negative."""
+    w_hat = jnp.fft.rfft2(_turbulent_state())
+    ours = velocity_hat(w_hat, *wavenumbers(SMALL_CFG))
+    reference = vorticity_to_velocity(make_grid(SMALL_CFG))(w_hat)
+    for a, b in zip(ours, reference):
+        assert jnp.allclose(jnp.fft.irfft2(a), jnp.fft.irfft2(b), atol=1e-4)
+
+
+def test_residual_tendency_matches_solver_equation():
+    """B2: the residual's right-hand side must equal the solver's own explicit plus
+    implicit terms, including the 2/3 dealiasing filter, on a vigorous field.
+    """
+    w = _turbulent_state() + 0.7  # non-zero mean also exercises the DC mode
+    w_hat = jnp.fft.rfft2(w)
+    equation = make_equation(SMALL_CFG)
+    reference = equation.explicit_terms(w_hat) + equation.implicit_terms(w_hat)
+    ours = tendency_hat(w_hat, SMALL_CFG)
+    error = jnp.linalg.norm(ours - reference) / jnp.linalg.norm(reference)
+    assert error < 1e-4
+
+
+def test_laplacian_leaves_the_mean_alone():
+    """B2: diffusion cannot act on a constant field. The DC wavenumber is zero; a
+    placeholder used to avoid 0/0 in the velocity inversion must not leak in here.
+    """
+    n = SMALL_CFG.grid_size
+    _, _, k2 = wavenumbers(SMALL_CFG)
+    assert jnp.allclose(jnp.fft.irfft2(laplacian(jnp.fft.rfft2(jnp.ones((n, n))), k2)), 0.0)
+
+
+def test_residual_is_small_for_a_vigorous_genuine_transition():
+    w = _turbulent_state()
+    w_next = advance(w, make_step_fn(SMALL_CFG), n_substeps=1)
+    assert pde_residual(w, w_next, SMALL_CFG) < 0.1

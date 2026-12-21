@@ -23,6 +23,7 @@ import jax_cfd.base.forcings as cfd_forcings
 import jax_cfd.base.grids as cfd_grids
 import jax_cfd.spectral.equations as spectral_equations
 import jax_cfd.spectral.time_stepping as time_stepping
+import jax_cfd.spectral.utils as spectral_utils
 from jaxtyping import Array, Complex, Float
 
 
@@ -44,22 +45,28 @@ def make_grid(cfg: PhysicsConfig) -> cfd_grids.Grid:
     )
 
 
-def make_step_fn(cfg: PhysicsConfig):
-    """Return step_hat(vorticity_hat) -> vorticity_hat, advancing one internal
-    dt in Fourier space.
+def make_equation(cfg: PhysicsConfig) -> spectral_equations.NavierStokes2D:
+    """The jax_cfd vorticity equation the solver integrates. Exposed so tests can check
+    the residual's tendency against the solver's own right-hand side.
     """
     grid = make_grid(cfg)
     # forcing_fn must be Callable[[Grid], ForcingFn]: NavierStokes2D calls it with
     # the grid internally (see its __post_init__), so partially apply k here.
     forcing_fn = functools.partial(cfd_forcings.kolmogorov_forcing, k=cfg.forcing_wavenumber)
-    equation = spectral_equations.NavierStokes2D(
+    return spectral_equations.NavierStokes2D(
         viscosity=1.0 / cfg.reynolds_number,
         grid=grid,
         smooth=cfg.smooth,
         forcing_fn=forcing_fn,
         drag=cfg.linear_drag,
     )
-    return time_stepping.crank_nicolson_rk4(equation, cfg.dt)
+
+
+def make_step_fn(cfg: PhysicsConfig):
+    """Return step_hat(vorticity_hat) -> vorticity_hat, advancing one internal
+    dt in Fourier space.
+    """
+    return time_stepping.crank_nicolson_rk4(make_equation(cfg), cfg.dt)
 
 
 def vorticity_to_hat(w: Float[Array, "H W"]) -> Complex[Array, "H W"]:
@@ -95,35 +102,39 @@ def make_ensemble_advance(cfg: PhysicsConfig, n_substeps: int):
 def wavenumbers(cfg: PhysicsConfig):
     """kx, ky, k2 arrays matching the grid's rfft2 layout -- the single source of
     truth for spectral derivatives, shared between the solver's RHS and the
-    residual referee.
+    residual referee. k2 is exact, including k2 = 0 at the DC (mean) mode; code that
+    divides by it must guard that mode itself (see velocity_hat).
     """
     n = cfg.grid_size
     k1d = 2.0 * jnp.pi * jnp.fft.fftfreq(n, d=cfg.domain_size / n)
     kx_full, ky_full = jnp.meshgrid(k1d, k1d, indexing="ij")
     kx = kx_full[:, : n // 2 + 1]
     ky = ky_full[:, : n // 2 + 1]
-    k2 = kx**2 + ky**2
-    k2_safe = k2.at[0, 0].set(1.0)  # avoid division by zero at the DC mode
-    return kx, ky, k2_safe
+    return kx, ky, kx**2 + ky**2
 
 
 def laplacian(w_hat: Complex[Array, "H Wh"], k2) -> Complex[Array, "H Wh"]:
     return -k2 * w_hat
 
 
-def nonlinear_term(w_hat: Complex[Array, "H Wh"], kx, ky, k2) -> Complex[Array, "H Wh"]:
-    """u . grad(w), computed spectrally: u = curl^-1(w) via the streamfunction
-    psi = -w / k2, then u.grad(w) = d(u*w)/dx + d(v*w)/dy pseudo-spectrally.
+def velocity_hat(w_hat: Complex[Array, "H Wh"], kx, ky, k2) -> tuple[Array, Array]:
+    """Velocity (u, v) from vorticity, with w = dv/dx - du/dy. The streamfunction solves
+    lap(psi) = -w, so psi_hat = +w_hat / k2, u = dpsi/dy and v = -dpsi/dx: the same
+    convention as jax_cfd. The mean of w carries no velocity, so the DC mode is set by a
+    placeholder divisor and then removed by the zero wavenumber.
     """
-    psi_hat = -w_hat / k2
-    u_hat = 1j * ky * psi_hat
-    v_hat = -1j * kx * psi_hat
-    u = jnp.fft.irfft2(u_hat)
-    v = jnp.fft.irfft2(v_hat)
-    w = jnp.fft.irfft2(w_hat)
-    adv_x_hat = 1j * kx * jnp.fft.rfft2(u * w)
-    adv_y_hat = 1j * ky * jnp.fft.rfft2(v * w)
-    return adv_x_hat + adv_y_hat
+    psi_hat = w_hat / jnp.where(k2 == 0, 1.0, k2)
+    return 1j * ky * psi_hat, -1j * kx * psi_hat
+
+
+def nonlinear_term(w_hat: Complex[Array, "H Wh"], kx, ky, k2) -> Complex[Array, "H Wh"]:
+    """u . grad(w), evaluated on the grid in the solver's own advective form. No
+    dealiasing filter is applied here; tendency_hat adds it.
+    """
+    u_hat, v_hat = velocity_hat(w_hat, kx, ky, k2)
+    u, v = jnp.fft.irfft2(u_hat), jnp.fft.irfft2(v_hat)
+    w_x, w_y = jnp.fft.irfft2(1j * kx * w_hat), jnp.fft.irfft2(1j * ky * w_hat)
+    return jnp.fft.rfft2(u * w_x + v * w_y)
 
 
 def forcing_hat(cfg: PhysicsConfig) -> Complex[Array, "H Wh"]:
@@ -143,3 +154,19 @@ def forcing_hat(cfg: PhysicsConfig) -> Complex[Array, "H Wh"]:
     kx, ky, _ = wavenumbers(cfg)
     return 1j * kx * fy_hat - 1j * ky * fx_hat
 
+
+def tendency_hat(w_hat: Complex[Array, "H Wh"], cfg: PhysicsConfig) -> Complex[Array, "H Wh"]:
+    """dw/dt in Fourier space: -u.grad(w) + nu*lap(w) - alpha*w + f, the same
+    right-hand side the solver integrates (checked in tests/test_residual.py), including
+    its 2/3-rule filter on the advection term when cfg.smooth is set.
+    """
+    kx, ky, k2 = wavenumbers(cfg)
+    advection_hat = nonlinear_term(w_hat, kx, ky, k2)
+    if cfg.smooth:
+        advection_hat = advection_hat * spectral_utils.brick_wall_filter_2d(make_grid(cfg))
+    return (
+        -advection_hat
+        + laplacian(w_hat, k2) / cfg.reynolds_number
+        - cfg.linear_drag * w_hat
+        + forcing_hat(cfg).astype(w_hat.dtype)
+    )
