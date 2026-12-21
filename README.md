@@ -1,21 +1,55 @@
 # NODA
 
-A real-time state-estimation service that estimates a 2D turbulent vorticity field
-from sparse (~1.2% coverage) noisy sensors using an ensemble Kalman filter (EnKF)
-whose forecast model is a neural surrogate (Fourier Neural Operator) instead of a
-numerical PDE solver.
+NODA asks whether ensemble spread tracks analysis error when one deterministic Fourier Neural Operator forecasts every member of an ensemble Kalman filter. In a 128 × 128 forced-vorticity experiment with 20 members and 200 noisy sensors, one 70-cycle run gave a pooled spread–skill ratio of 0.207 for the FNO and 0.998 for the numerical model. Both runs used a 0.76 anomaly multiplier, and both frequently placed the truth outside the ensemble range. A separate inflation sweep and a five-network ensemble left large terminal errors. These exploratory results motivate a test of how shared forecast errors, initialisation and repeated deflation each affect calibration.
 
-The project's actual subject: when every ensemble member is pushed through the same
-network with the same weights, the filter's only uncertainty instrument -- how much
-members disagree with each other -- is structurally blind to any error the *shared
-network* makes, no matter how badly wrong it is. State error still shows up as
-spread and gets measured correctly; model error doesn't, and the filter reports
-itself as far more trustworthy than it actually is. This repo measures that effect
-with real numbers, tests whether the obvious fixes actually cure it, and builds an
-independent, physics-based check that catches it in deployment.
+NODA is an offline research benchmark. Its current results cover the spin-up of a forced
+flow, not developed turbulence.
 
-See [CLAUDE.md](CLAUDE.md) for the full architecture, conventions, and build plan,
-and [PROBLEM.md](PROBLEM.md) for the motivating write-up of *why* this matters.
+## Status: under revision
+
+An audit in December 2026 found that the results below do not support the claims
+originally made for them. They are kept as labelled legacy evidence while the code and
+experiments are corrected. The audit material is in [`audit/`](audit/), and the original
+figures and tables are in [`legacy/`](legacy/).
+
+Known issues:
+
+- **Training bug.** Complex gradients are not conjugated before the Adam update
+  (`src/noda/models/train.py`), so the imaginary parts of the spectral weights are
+  updated in the wrong direction. This affects every FNO checkpoint used below.
+- **Residual bug.** The advection term in the PDE residual has the wrong sign
+  (`src/noda/physics/solver.py`). The solver itself uses jax-cfd and is unaffected.
+- **Laminar window.** In the evaluated cycles, about 100% of the vorticity variance is in
+  the single forced mode. The flow breaks up only around frames 200–300.
+- **Spin-up pooling.** The spread–skill ratios pool all 70 cycles, including the large
+  starting spread. In cycles 36–70 the ratio is 0.000 for both A and B.
+- **Unpaired runs.** The Experiment 3 configurations used different random initial ensembles and
+  observation noise. Each result is one run, without uncertainty estimates.
+- **Test-set selection.** Inflation factors and the five networks were chosen using test
+  data.
+- **Missing baselines.** At cycle 70, the training-set mean at the same frame has an RMSE
+  of 0.071, lower than the numerical filter's 0.116. The numerical model run without any
+  sensors also ends at 0.116.
+- **Docker.** The image build is expected to fail, because two tests need data or git
+  metadata that the image does not contain.
+
+See [PROBLEM.md](PROBLEM.md) for the hypotheses and their current outcomes, and
+[CLAUDE.md](CLAUDE.md) for architecture and conventions.
+
+## Setup of the reported experiments
+
+| Setting | Value |
+|---|---|
+| State | vorticity on a 128 × 128 periodic grid |
+| Ensemble size | N = 20 members (the cost sweep also uses 10, 50 and 100) |
+| Sensors | 200 fixed random grid points (about 1.2% of cells) |
+| Observation noise | standard deviation 0.1 |
+| Length | 70 assimilation cycles (Experiment 4 adds a 30-cycle burn-in) |
+| Localisation | Gaspari–Cohn taper, zero beyond a radius of 4 grid cells |
+| Initial ensemble | true initial state plus white noise (standard deviation 1.0) |
+| Filter | stochastic EnKF with perturbed observations |
+
+At this localisation radius, 55% of grid cells receive no direct sensor update.
 
 ## Quickstart
 
@@ -28,14 +62,13 @@ make data   # generate train/val/test/OOD trajectories + sensor mask
 make test   # run the test suite
 ```
 
-Training a surrogate and running the full experiment sweep need a trained
-checkpoint (`checkpoints/fno_seed0_best.eqx` at minimum -- see
-[infra/aws/README.md](infra/aws/README.md) for the AWS training workflow used
-throughout this project):
+Training a surrogate and running the full experiment sweep need trained checkpoints,
+which are not committed. See [infra/aws/README.md](infra/aws/README.md) for the training
+workflow. Experiment 3 needs seeds 0, 1, 2, 3 and 7.
 
 ```bash
 PYTHONPATH=src python -m noda.models.train   # trains one surrogate seed
-make bench                                    # regenerates all four experiment figures
+make bench                                    # runs all four experiments, writes to figures/
 ```
 
 ## Docker
@@ -45,152 +78,132 @@ docker build -t noda .
 docker run -it noda bash
 ```
 
-The image installs the environment and runs the test suite at build time as a
-sanity check (checkpoint-dependent tests skip, same as a fresh git clone -- trained
-weights are never baked into the image). CPU-only by design, matching this
-project's own determinism requirement for data generation.
+The image is CPU-only and runs the test suite at build time. See the known issue above.
 
-## The four experiments
+## Legacy results
 
-All images below are copies of the real output of `make bench`, committed under
-[`legacy/assets/`](legacy/assets/) so they render here without needing anything run locally --
-regenerate them yourself any time with the commands shown per experiment.
+All figures and numbers in this section come from the pre-fix code. **Do not cite them as
+current results.** Provenance is in [`legacy/README.md`](legacy/README.md).
 
-### 1 -- Necessity
+### 1 -- Free-running surrogate
 
-```
-python -m noda.eval.divergence
-```
+`python -m noda.eval.divergence`
 
 <img src="legacy/assets/divergence_seed0.png" width="600">
 
-A free-running surrogate (no correction loop, just repeatedly predicting its own
-output forward) diverges from the true trajectory -- expected for a chaotic system.
-The EnKF-corrected version, given the exact same surrogate, stays on the attractor
-because it never runs more than one assimilation interval before an observation
-pulls it back. This is the reason the whole project's setup makes sense: a model too
-unreliable to forecast alone is entirely usable inside a correction loop.
+Run without corrections, the surrogate becomes unstable, and its enstrophy grows far
+beyond the true value. The true flow is still dominated by its forced mode over most of
+this period, so this shows instability of the network rather than chaotic divergence.
 
-### 2 -- Equivalence (cost vs. accuracy)
+An earlier version of this README said the EnKF-corrected surrogate stays on the
+attractor. No assimilated curve is shown here, so that claim is withdrawn. In the audit's
+runs, the surrogate ended cycle 70 at RMSE 1.016 with sensors and 1.034 without.
 
-```
-python -m noda.eval.benchmark
-```
+### 2 -- Cost and accuracy
+
+`python -m noda.eval.benchmark`
 
 <img src="legacy/assets/experiment2_cost.png" width="600">
 
-The surrogate is cheaper per assimilation cycle than the real solver at every
-ensemble size tested -- but *how much* cheaper narrows as the ensemble grows (both
-scale, just at different rates). The honest accompanying number, not shown on this
-axis: at matched ensemble size and 70 cycles, the numerical solver reaches RMSE
-0.083 versus the surrogate's 0.999 -- roughly 10x worse. Speed alone isn't the
-point; it's what buys the ability to run more members or assimilate more often.
+The surrogate was 1.2–1.7× faster per cycle on CPU, based on one timing per point. After
+70 cycles its RMSE was 0.999, against 0.083 for the numerical solver: about 12× worse in
+this run. The speed-up did not buy accuracy.
 
-### 3 -- Calibration (the core result)
+### 3 -- Calibration
 
-```
-python -m noda.eval.calibration
-```
+`python -m noda.eval.calibration`
 
 <img src="legacy/assets/experiment3_summary_bars.png" width="800">
 
-Four configurations, all else held identical: **A** (real solver, control) is
-accurate, and calibrated on the pooled measure: its inflation (0.76) was tuned to
-bring the spread-skill ratio, pooled over every cell and cycle, to 1.0 (the rank
-histograms below show it is not calibrated cell by cell). **B** (one trained network) is ~5x more
-overconfident than it should be (spread-skill 0.207 vs. A's 0.998) *and* ~10x less
-accurate. **C** (same network + tuned inflation) buys a better-looking calibration
-number without buying any real accuracy back -- exactly the "isotropic inflation
-can't fix directional bias" prediction this project set out to test. **D** (five
-independently-trained networks, each verified individually functional before being
-trusted) does **not** fix the overconfidence either, and comes out slightly less
-accurate than the single-network case -- a genuine negative result, kept rather than
-hidden.
+| Config | Forward model | Anomaly multiplier | Pooled spread–skill | RMSE at cycle 70 |
+|---|---|---|---|---|
+| A | numerical solver | 0.76 | 0.998 | 0.116 |
+| B | 1 FNO (seed 0) | 0.76 | 0.207 | 1.016 |
+| C | 1 FNO (seed 0) | 1.0, selected by sweep | 1.251 | 1.005 |
+| D | 5 FNOs | 0.76 | 0.180 | 1.437 |
+
+A ratio of 1 means spread matches error on average; below 1 means spread is too small. The
+figure's labels are historical: a multiplier of 0.76 is deflation, so B is not "no
+inflation", and C is not inflated.
+
+- **A and B:** both ensembles collapsed under 0.76 deflation. Their pooled spreads are
+  almost equal (0.131 and 0.139), so the lower ratio for B mostly reflects its larger
+  error. A's 0.998 comes from pooling the starting spread with later errors and is not
+  evidence of calibration.
+- **C:** the selected factor was 1.0, which leaves the ensemble unchanged. Inflation above
+  1 destabilised the filter: in the audit's runs, factors of 1.05 and 1.10 ended at RMSE
+  1.99 and 10.5. This experiment therefore does not test whether inflation can correct
+  surrogate error.
+- **D:** terminal RMSE was 41% higher than B's. The networks were selected on the test
+  set, and the cause is unresolved. The audit found weak individual networks and
+  correlated errors between them; deflation also reduces the spread between networks.
 
 <img src="legacy/assets/experiment3_rank_histograms.png" width="800">
 
-The rank histograms add what the pooled number hides. The values below are read
-from the figure (about 1.13 million cell-cycles per configuration, within 1% of
-70 cycles x 128^2 cells); a calibrated 20-member ensemble would put the truth outside
-its members' range about 9.5% of the time.
+A calibrated 20-member ensemble would place the truth below all members about 4.8% of the
+time and above all members about 4.8% of the time.
 
-| Config | Truth outside the members' range | Truth above all members / below all members |
+| Config | Truth below all members | Truth above all members |
 |---|---|---|
-| A -- numerical | ~87% | ~1.0 (symmetric) |
-| B -- single surrogate | ~89% | ~1.55 |
-| C -- surrogate + inflation | ~6% | ~2.3 |
-| D -- multi-surrogate | ~84% | ~1.6 |
+| A | ~43% | ~43% |
+| B | ~35% | ~54% |
+| C | ~2% | ~4% |
+| D | ~31% | ~51% |
 
-- **A is underdispersed cell by cell, but shows no systematic bias.** Its U is as deep as B's, so its
-  spread-skill of 1.0 means spread and error match *on average*, not everywhere. Its
-  U is symmetric: the truth falls above and below the ensemble equally often.
-- **What separates the surrogates from A is the lopsided U.** In B and D the truth lies
-  above every member about 1.5-1.6 times as often as below: the members miss on the
-  same side, the signature of an error they all share.
-- **Inflation removes the U but not the lopsidedness.** C's histogram is slightly
-  dome-shaped (overdispersed, consistent with its spread-skill of 1.25), yet the truth is
-  still above the ensemble about 2.3 times as often as below. Widening the ensemble did
-  not remove the shared directional error -- the "isotropic inflation can't fix
-  directional bias" prediction, seen directly.
+These values were **read from the figure**, not saved by the code. A, B and D place the
+truth outside the ensemble far too often. The tails are nearly equal for A and unequal for
+B, C and D. Equal tails do not show that A is unbiased, because errors of opposite sign in
+different places or cycles can cancel. The unequal tails suggest a systematic error but do
+not identify its source.
 
-**Open item:** why A is so underdispersed cell by cell while matching on average is not
-yet diagnosed (a likely candidate is spread concentrated in a few regions, for example far
-from the sensors). A map of spread against error per cell would settle it, and the
-calibration script should save the histogram counts so these values no longer have to
-be read from the figure.
+### 4 -- Out-of-distribution check
 
-### 4 -- OOD / external referee
-
-```
-python -m noda.eval.ood
-```
+`python -m noda.eval.ood`
 
 <img src="legacy/assets/experiment4_residual_and_rmse.png" width="600">
-
-An independent, physics-based check (never touching ensemble spread or network
-weights) watches the filter across an induced regime shift (a Reynolds-number and
-forcing-pattern change the surrogate never trained on). The residual jumps sharply
-exactly at the shift and stays elevated -- a real, usable detection signal, not
-noise.
-
 <img src="legacy/assets/experiment4_roc.png" width="450">
 
-That signal is strong: ROC AUC = 0.971, confirmed across two independently
-regenerated OOD datasets, with essentially zero false alarms beforehand. What this
-figure *doesn't* show, and is worth stating plainly: detecting the drift did not, on
-its own, translate into a full recovery of accuracy once the filter fell back to the
-numerical solver -- because that solver was still configured for the *original*
-training regime, not the true unknown one. Detecting failure is solved here; knowing
-what to do about an unknown regime once you've detected it is a harder, still-open
-question.
+At cycle 35 the observations switch abruptly to an unrelated trajectory with a different
+Reynolds number and forcing. The residual separates this one splice with an AUC of 0.971,
+which is exactly 34 of 35 cycles; the missed cycle was labelled one step early.
 
-### Headline numbers (spread-skill ratio: 1.0 = honest, <1 = overconfident)
+- **Not specific to the regime:** in the audit, splices to an unrelated part of another
+  trajectory from the *same* regime gave the same AUC.
+- **A simpler signal did as well:** plain observation-minus-forecast error scored 1.0.
+- **The fallback did not recover accuracy:** post-switch RMSE was 10.19 with it and 10.16
+  without. In the audit it also failed with the correct OOD solver.
 
-| Config | Forward model | Spread-skill | RMSE |
-|---|---|---|---|
-| A -- numerical | real solver (control) | 0.998 | 0.116 |
-| B -- single surrogate | 1 trained FNO | 0.207 | 1.016 |
-| C -- surrogate + inflation | 1 FNO, inflation tuned | 1.251 | 1.005 |
-| D -- multi-surrogate | 5 independently-trained FNOs | 0.180 | 1.437 |
+Detecting a regime change therefore remains open.
 
-See [CLAUDE.md](CLAUDE.md) SS10 for this project's honesty rules (never claim to
-have invented the individual published techniques used here; report negative
-results, not just positive ones) and PROBLEM.md/CLAUDE.md for the full reasoning
-behind why this specific failure mode matters.
+## Related work
+
+Verified references (bibliographic record or abstract checked, December 2026):
+
+- Burgers, van Leeuwen & Evensen (1998). [Analysis Scheme in the Ensemble Kalman Filter](https://www.knmi.nl/research/publications/analysis-scheme-in-the-ensemble-kalman-filter). *Mon. Wea. Rev.* 126, 1719–1724. The perturbed-observation filter used here.
+- Gaspari & Cohn (1999). Construction of correlation functions in two and three dimensions. *Q. J. R. Meteorol. Soc.* 125, 723–757. The localisation taper used here.
+- Hamill (2001). Interpretation of Rank Histograms for Verifying Ensemble Forecasts. *Mon. Wea. Rev.* 129, 550–560. Why histogram shape alone does not diagnose the cause.
+- Gneiting, Raftery, Westveld & Goldman (2005). [Calibrated Probabilistic Forecasting Using Ensemble Model Output Statistics and Minimum CRPS Estimation](https://sites.stat.washington.edu/raftery/Research/PDF/gneiting2005.pdf). *Mon. Wea. Rev.* 133.
+- Anderson (2007). An adaptive covariance inflation error correction algorithm for ensemble filters. *Tellus A* 59, 210–224.
+- Whitaker & Hamill (2012). Evaluating Methods to Account for System Errors in Ensemble Data Assimilation. *Mon. Wea. Rev.* 140, 3078–3089.
+- Ferro (2014). [Fair scores for ensemble forecasts](https://ore.exeter.ac.uk/repository/handle/10871/20641). *Q. J. R. Meteorol. Soc.* The basis for the fair CRPS.
+- Brajard, Carrassi, Bocquet & Bertino (2020). [Combining data assimilation and machine learning to emulate a dynamical model from sparse and noisy observations: a case study with the Lorenz 96 model](https://arxiv.org/abs/2001.01520). *J. Comput. Sci.* 44, 101171.
+- Farchi, Laloyaux, Bonavita & Bocquet (2021). [Using machine learning to correct model error in data assimilation and forecast applications](https://arxiv.org/abs/2010.12605). *Q. J. R. Meteorol. Soc.*, [doi:10.1002/qj.4116](https://doi.org/10.1002/qj.4116).
+- Kotsuki, Shiraishi & Okazaki (2025). [Ensemble data assimilation to diagnose AI-based weather prediction models: a case with ClimaX version 0.3.1](https://gmd.copernicus.org/articles/18/7215/2025/). *Geosci. Model Dev.* 18, 7215–7225. The closest precedent: an ensemble Kalman filter cycled with ClimaX, which showed weaker error growth than dynamical models and needed higher inflation.
 
 ## Layout
 
 ```
 src/noda/
-  physics/      solver.py (jax-cfd wrapper) | residual.py (PDE residual = the referee)
+  physics/      solver.py (jax-cfd wrapper) | residual.py (PDE residual check)
                 observation.py (H, exact, sparse point sampling)
   data/         generate.py (trajectories, incl. held-out OOD regime) | sensors.py
   models/       fno.py (Equinox FNO) | train.py (rollout-regularised training)
-  assimilation/ enkf.py (the core EnKF) | inflation.py | ood.py (fallback mechanism)
+  assimilation/ enkf.py (the EnKF) | inflation.py | ood.py (fallback mechanism)
   eval/         metrics.py | divergence.py | benchmark.py | calibration.py | ood.py
   utils/        seed.py, io.py, sharding.py
 configs/        hydra: physics/ data/ model/ da/ train/
 infra/aws/      GPU training infrastructure (provision/bootstrap/terminate scripts)
-tests/          physics conservation, EnKF known-answer, metric correctness, and
-                more -- see `make test`
+tests/          solver stability, EnKF known-answer, metric correctness, and more
+audit/          December 2026 audit scripts and report
+legacy/         pre-fix figures and result tables
 ```

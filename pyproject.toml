@@ -1,7 +1,7 @@
 [project]
 name = "noda"
 version = "0.1.0"
-description = "Measuring and correcting overconfidence in surrogate-driven EnKF"
+description = "Measuring ensemble calibration in surrogate-driven EnKF"
 requires-python = ">=3.11,<3.13"
 dependencies = [
   "jax>=0.4.28,<0.5",
