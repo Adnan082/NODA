@@ -1,0 +1,9 @@
+Experiment 3: calibration -- spread-skill ratio + accuracy
+
+config                   spread_skill       rmse
+A_numerical                    0.9984     0.1164
+B_surrogate_noinfl             0.2074     1.0157
+C_surrogate_infl               1.2507     1.0052
+D_multisurrogate               0.1803     1.4371
+
+C's tuned inflation factor: 1.0

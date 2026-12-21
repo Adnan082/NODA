@@ -1,0 +1,15 @@
+Experiment 2: equivalence -- cost/latency + accuracy
+
+forward_model  n_ens     ms/cycle        $/cycle
+numerical        10       531.64       1.48e-05
+numerical        20      1119.38       3.11e-05
+numerical        50      2547.57       7.08e-05
+numerical       100      5122.59       1.42e-04
+surrogate        10       313.23       8.70e-06
+surrogate        20       657.55       1.83e-05
+surrogate        50      1485.56       4.13e-05
+surrogate       100      4126.29       1.15e-04
+
+Accuracy after 70 cycles (RMSE, lower is better):
+  numerical    0.0834
+  surrogate    0.9987

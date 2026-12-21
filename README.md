@@ -53,7 +53,7 @@ project's own determinism requirement for data generation.
 ## The four experiments
 
 All images below are copies of the real output of `make bench`, committed under
-[`assets/`](assets/) so they render here without needing anything run locally --
+[`legacy/assets/`](legacy/assets/) so they render here without needing anything run locally --
 regenerate them yourself any time with the commands shown per experiment.
 
 ### 1 -- Necessity
@@ -62,7 +62,7 @@ regenerate them yourself any time with the commands shown per experiment.
 python -m noda.eval.divergence
 ```
 
-<img src="assets/divergence_seed0.png" width="600">
+<img src="legacy/assets/divergence_seed0.png" width="600">
 
 A free-running surrogate (no correction loop, just repeatedly predicting its own
 output forward) diverges from the true trajectory -- expected for a chaotic system.
@@ -77,7 +77,7 @@ unreliable to forecast alone is entirely usable inside a correction loop.
 python -m noda.eval.benchmark
 ```
 
-<img src="assets/experiment2_cost.png" width="600">
+<img src="legacy/assets/experiment2_cost.png" width="600">
 
 The surrogate is cheaper per assimilation cycle than the real solver at every
 ensemble size tested -- but *how much* cheaper narrows as the ensemble grows (both
@@ -92,7 +92,7 @@ point; it's what buys the ability to run more members or assimilate more often.
 python -m noda.eval.calibration
 ```
 
-<img src="assets/experiment3_summary_bars.png" width="800">
+<img src="legacy/assets/experiment3_summary_bars.png" width="800">
 
 Four configurations, all else held identical: **A** (real solver, control) is
 accurate, and calibrated on the pooled measure: its inflation (0.76) was tuned to
@@ -107,7 +107,7 @@ trusted) does **not** fix the overconfidence either, and comes out slightly less
 accurate than the single-network case -- a genuine negative result, kept rather than
 hidden.
 
-<img src="assets/experiment3_rank_histograms.png" width="800">
+<img src="legacy/assets/experiment3_rank_histograms.png" width="800">
 
 The rank histograms add what the pooled number hides. The values below are read
 from the figure (about 1.13 million cell-cycles per configuration, within 1% of
@@ -145,7 +145,7 @@ be read from the figure.
 python -m noda.eval.ood
 ```
 
-<img src="assets/experiment4_residual_and_rmse.png" width="600">
+<img src="legacy/assets/experiment4_residual_and_rmse.png" width="600">
 
 An independent, physics-based check (never touching ensemble spread or network
 weights) watches the filter across an induced regime shift (a Reynolds-number and
@@ -153,7 +153,7 @@ forcing-pattern change the surrogate never trained on). The residual jumps sharp
 exactly at the shift and stays elevated -- a real, usable detection signal, not
 noise.
 
-<img src="assets/experiment4_roc.png" width="450">
+<img src="legacy/assets/experiment4_roc.png" width="450">
 
 That signal is strong: ROC AUC = 0.971, confirmed across two independently
 regenerated OOD datasets, with essentially zero false alarms beforehand. What this
