@@ -12,13 +12,19 @@ originally made for them. They are kept as labelled legacy evidence while the co
 experiments are corrected. The audit material is in [`audit/`](audit/), and the original
 figures and tables are in [`legacy/`](legacy/).
 
-Known issues:
+**Code fixes so far (December 2026).** Both bugs below, the off-by-one OOD labels and the
+trigger calibration on scored data are now fixed in the code and covered by tests. The
+networks have **not** been retrained and the experiments have **not** been rerun, so every
+result on this page still comes from the old code.
 
-- **Training bug.** Complex gradients are not conjugated before the Adam update
-  (`src/noda/models/train.py`), so the imaginary parts of the spectral weights are
-  updated in the wrong direction. This affects every FNO checkpoint used below.
-- **Residual bug.** The advection term in the PDE residual has the wrong sign
-  (`src/noda/physics/solver.py`). The solver itself uses jax-cfd and is unaffected.
+Known issues with the results:
+
+- **Training bug.** Complex gradients were not conjugated before the Adam update
+  (`src/noda/models/train.py`), so the imaginary parts of the spectral weights were
+  updated in the wrong direction. This affects every FNO checkpoint used below
+  ([list](legacy/CHECKPOINTS.md)).
+- **Residual bug.** The advection term in the PDE residual had the wrong sign
+  (`src/noda/physics/solver.py`). The solver itself uses jax-cfd and was unaffected.
 - **Laminar window.** In the evaluated cycles, about 100% of the vorticity variance is in
   the single forced mode. The flow breaks up only around frames 200–300.
 - **Spin-up pooling.** The spread–skill ratios pool all 70 cycles, including the large
@@ -30,8 +36,6 @@ Known issues:
 - **Missing baselines.** At cycle 70, the training-set mean at the same frame has an RMSE
   of 0.071, lower than the numerical filter's 0.116. The numerical model run without any
   sensors also ends at 0.116.
-- **Docker.** The image build is expected to fail, because two tests need data or git
-  metadata that the image does not contain.
 
 See [PROBLEM.md](PROBLEM.md) for the hypotheses and their current outcomes, and
 [CLAUDE.md](CLAUDE.md) for architecture and conventions.
@@ -74,11 +78,11 @@ make bench                                    # runs all four experiments, write
 ## Docker
 
 ```bash
-docker build -t noda .
+docker build --build-arg GIT_SHA=$(git rev-parse HEAD) -t noda .
 docker run -it noda bash
 ```
 
-The image is CPU-only and runs the test suite at build time. See the known issue above.
+The image is CPU-only and runs the test suite at build time.
 
 ## Legacy results
 
