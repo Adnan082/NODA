@@ -97,3 +97,71 @@ def test_run_end_to_end_smoke(tmp_path):
     reloaded = eqx.tree_deserialise_leaves(latest_path, template)
     w = jnp.zeros((GRID, GRID), dtype=jnp.float32)
     assert jnp.array_equal(model(w), reloaded(w))
+
+
+def test_complex_param_descends():
+    """B1: JAX returns the CONJUGATE of the descent direction for a complex parameter.
+    One Adam step on |z - 1j|^2 from z = 0 must lower the loss (it used to raise it from
+    1.00 to 1.21).
+    """
+    import optax
+
+    from noda.models.train import apply_optimizer
+
+    def loss(params):
+        return jnp.abs(params["z"] - 1j) ** 2
+
+    params = {"z": jnp.array(0j)}
+    optimizer = optax.adam(0.1)
+    updated, _ = apply_optimizer(optimizer, jax.grad(loss)(params), optimizer.init(params), params)
+    assert float(loss(updated)) < float(loss(params))
+
+
+def test_train_step_moves_spectral_weights_downhill():
+    """B1 on the real training step: with every other leaf's update discarded, the change
+    applied to one spectral weight must point downhill in BOTH its real and imaginary
+    parts, judged by finite differences rather than by autodiff.
+    """
+    import optax
+
+    from noda.models.train import rollout_loss
+
+    def leaf(m):
+        return m.fourier_layers[0].spectral_conv.weight1
+
+    model = _tiny_model(jax.random.PRNGKey(0))
+    w0 = jax.random.normal(jax.random.PRNGKey(1), (2, GRID, GRID), dtype=jnp.float32)
+    targets = jax.random.normal(jax.random.PRNGKey(2), (2, 1, GRID, GRID), dtype=jnp.float32)
+
+    def loss_at(weight):
+        return float(rollout_loss(eqx.tree_at(leaf, model, weight), w0, targets))
+
+    optimizer = optax.sgd(1.0)
+    step = make_train_step(optimizer)
+    stepped, _, _ = step(model, optimizer.init(eqx.filter(model, eqx.is_array)), w0, targets)
+    change = leaf(stepped) - leaf(model)
+
+    eps = 1e-2
+    for part, unit in ((jnp.real, 1.0), (jnp.imag, 1j)):
+        idx = jnp.unravel_index(jnp.argmax(jnp.abs(part(change))), change.shape)
+        plus = loss_at(leaf(model).at[idx].add(eps * unit))
+        minus = loss_at(leaf(model).at[idx].add(-eps * unit))
+        slope = (plus - minus) / (2 * eps)
+        assert np.isclose(float(part(change)[idx]), -slope, rtol=0.05)
+
+
+def test_validation_padding_counts_each_window_once():
+    """B7: the last chunk is padded to a fixed shape by wrapping around. Padded windows
+    must not be counted twice in the validation loss.
+    """
+    from noda.models.train import build_windows, evaluate_full, rollout_loss
+
+    model = _tiny_model(jax.random.PRNGKey(0))
+    # Growing amplitude makes windows unequal, so double-counting visibly shifts the mean.
+    scale = jnp.arange(1.0, 7.0)[None, :, None, None]
+    data = scale * jax.random.normal(jax.random.PRNGKey(3), (1, 6, GRID, GRID), dtype=jnp.float32)
+    windows = jnp.asarray(build_windows(1, 6, 1))
+    assert windows.shape[0] == 5  # not a multiple of the chunk size below
+
+    exact = float(rollout_loss(model, data[0, :-1], data[0, 1:, None]))
+    assert np.isclose(evaluate_full(model, windows, data, 1, chunk_size=4), exact, rtol=1e-5)
